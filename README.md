@@ -2,6 +2,22 @@
 
 A Go CLI for a church’s Breeze ChMS account. The local credential relay starts in read-only mode by default. It uses the Go standard library and requires Go 1.25 or newer to build. The relay and CLI run on the same Mac or Linux machine under the same user account.
 
+## Count Sunday service check-ins
+
+After [starting the relay](#connect), list events for the Sunday you want to report on.
+
+```sh
+./bin/breezectl events --start 2026-12-20 --end 2026-12-20
+```
+
+Find the service in the results and pass its event instance ID to `attendance`. This example uses the fictional instance ID `34567`.
+
+```sh
+./bin/breezectl attendance 34567 --count
+```
+
+If Breeze returns 84 person attendance records, the command prints `84`. For an event tracked by anonymous headcount, use `./bin/breezectl attendance 34567 --type anonymous` to retrieve the headcount.
+
 ## Connect
 
 Build from this directory.
@@ -72,3 +88,7 @@ Existing PHP, Python, and Node wrappers expose general API access or mutation me
 A hosted MCP connector also exists. Its sign-in asks for the Breeze key and its tools include writes. [UsefulAPI connector](https://usefulapi.io/breeze-chms/)
 
 Run the local routing, credential, and relay tests with `go test ./...`.
+
+## License
+
+[MIT](LICENSE)
