@@ -23,17 +23,18 @@ var (
 )
 
 type breezeAPI struct {
-	subdomain string
-	key       string
-	client    *http.Client
-	next      time.Time
+	subdomain   string
+	key         string
+	allowWrites bool
+	client      *http.Client
+	next        time.Time
 }
 
-func newBreezeAPI(subdomain, key string) *breezeAPI {
+func newBreezeAPI(subdomain, key string, allowWrites bool) *breezeAPI {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableKeepAlives = true
-	return &breezeAPI{subdomain: subdomain, key: key, client: &http.Client{
+	return &breezeAPI{subdomain: subdomain, key: key, allowWrites: allowWrites, client: &http.Client{
 		Transport: transport,
 		Timeout:   25 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -42,8 +43,8 @@ func newBreezeAPI(subdomain, key string) *breezeAPI {
 	}}
 }
 
-func (api *breezeAPI) read(ctx context.Context, req request) (json.RawMessage, error) {
-	target, err := route(req)
+func (api *breezeAPI) execute(ctx context.Context, req request) (json.RawMessage, error) {
+	target, err := route(req, api.allowWrites)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +131,13 @@ func (api *breezeAPI) response(command string, data []byte) (json.RawMessage, er
 				}
 			}
 			return json.Marshal(value)
+		}
+	case bool:
+		if _, write := writes[command]; !write {
+			return nil, errors.New(unexpectedResponseMessage)
+		}
+		if !value {
+			return nil, errors.New("Breeze returned an unsuccessful response")
 		}
 	default:
 		return nil, errors.New(unexpectedResponseMessage)

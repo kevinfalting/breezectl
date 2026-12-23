@@ -1,6 +1,6 @@
 ---
 name: breeze-chms
-description: Use breezectl, this repository's read-only Breeze ChMS CLI, to look up church records, investigate activity, and answer questions or compile reports from live Breeze data.
+description: Use breezectl, this repository's Breeze ChMS CLI, to look up church records, investigate activity, and answer questions or compile reports from live Breeze data.
 ---
 
 # Breeze ChMS
@@ -10,6 +10,8 @@ description: Use breezectl, this repository's read-only Breeze ChMS CLI, to look
 Run commands from the repository root. Use the existing `./bin/breezectl` binary or build it with `mkdir -p bin && go build -o bin/breezectl .`. See [README.md](../../README.md) for prerequisites and CLI examples.
 
 Run `./bin/breezectl check` when the connection is uncertain. If there is no relay, the user starts `./bin/breezectl serve YOUR_SUBDOMAIN` in their own Terminal, enters the API key at the hidden prompt, and leaves the relay open. Use the CLI for subsequent reads. The key stays in the user's relay process and belongs only in the hidden prompt.
+
+The relay starts in read-only mode. To enable write commands for a session, the user starts the relay with `./bin/breezectl serve --rw YOUR_SUBDOMAIN`. Use write commands when the user requests a Breeze change. See the [README](../../README.md) for examples.
 
 ## Query
 

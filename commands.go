@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +18,7 @@ type option struct {
 
 type operation struct {
 	path, help, positional string
-	options                []option
+	options, required      []option
 }
 
 var (
@@ -30,40 +31,40 @@ var (
 )
 
 var reads = map[string]operation{
-	"check":   {"account/summary", "Verify the connection without displaying account data", "", nil},
-	"account": {"account/summary", "Show account information and timezone", "", nil},
-	"people": {"people", "List or filter people", "", []option{
+	"check":   {path: "account/summary", help: "Verify the connection without displaying account data"},
+	"account": {path: "account/summary", help: "Show account information and timezone"},
+	"people": {path: "people", help: "List or filter people", options: []option{
 		{"limit", "positive", "Page size (default 100)"}, {"offset", "nonnegative", "Number of people to skip"},
 		details, {"tag", "id", "Filter by tag ID"}, {"filter-json", "object", "Breeze profile filter as a JSON object"},
 	}},
-	"person":         {"people", "Show a person", "person_id", []option{details}},
-	"profile-fields": {"profile", "List profile field definitions", "", nil},
-	"tags":           {"tags/list_tags", "List tags", "", []option{{"folder-id", "id", "Filter by folder ID"}}},
-	"tag-folders":    {"tags/list_folders", "List tag folders", "", nil},
-	"events": {"events", "List event instances in a date range", "", []option{
+	"person":         {path: "people", help: "Show a person", positional: "person_id", options: []option{details}},
+	"profile-fields": {path: "profile", help: "List profile field definitions"},
+	"tags":           {path: "tags/list_tags", help: "List tags", options: []option{{"folder-id", "id", "Filter by folder ID"}}},
+	"tag-folders":    {path: "tags/list_folders", help: "List tag folders"},
+	"events": {path: "events", help: "List event instances in a date range", options: []option{
 		startDate, endDate, {"category-id", "nonnegative", "Calendar ID"},
 		{"limit", "1000", "Maximum events (default 500, max 1000)"}, details, eligible,
 	}},
-	"event": {"events/list_event", "Show an event instance or its series schedule", "instance_id", []option{
+	"event": {path: "events/list_event", help: "Show an event instance or its series schedule", positional: "instance_id", options: []option{
 		details, eligible, {"schedule", "1", "Show instances in the same series"},
 		{"schedule-direction", "before|after", "Schedule direction (before or after)"},
 		{"schedule-limit", "100", "Maximum scheduled instances (max 100)"},
 	}},
-	"calendars": {"events/calendars/list", "List calendars", "", nil},
-	"locations": {"events/locations", "List locations", "", nil},
-	"attendance": {"events/attendance/list", "List attendance for an event instance", "instance_id", []option{
+	"calendars": {path: "events/calendars/list", help: "List calendars"},
+	"locations": {path: "events/locations", help: "List locations"},
+	"attendance": {path: "events/attendance/list", help: "List attendance for an event instance", positional: "instance_id", options: []option{
 		{"details", "true", "Include person details"},
 		{"type", "person|anonymous", "Attendance type (person or anonymous)"},
 	}},
-	"eligible-people": {"events/attendance/eligible", "List eligible people for an event instance", "instance_id", nil},
-	"forms":           {"forms/list_forms", "List forms", "", []option{{"is-archived", "1", "List archived forms"}}},
-	"form-fields":     {"forms/list_form_fields", "List fields for a form", "form_id", nil},
-	"form-entries":    {"forms/list_form_entries", "List entries for a form", "form_id", []option{details}},
-	"volunteers":      {"volunteers/list", "List volunteers for an event instance", "instance_id", nil},
-	"volunteer-roles": {"volunteers/list_roles", "List roles for an event instance", "instance_id", []option{
+	"eligible-people": {path: "events/attendance/eligible", help: "List eligible people for an event instance", positional: "instance_id"},
+	"forms":           {path: "forms/list_forms", help: "List forms", options: []option{{"is-archived", "1", "List archived forms"}}},
+	"form-fields":     {path: "forms/list_form_fields", help: "List fields for a form", positional: "form_id"},
+	"form-entries":    {path: "forms/list_form_entries", help: "List entries for a form", positional: "form_id", options: []option{details}},
+	"volunteers":      {path: "volunteers/list", help: "List volunteers for an event instance", positional: "instance_id"},
+	"volunteer-roles": {path: "volunteers/list_roles", help: "List roles for an event instance", positional: "instance_id", options: []option{
 		{"show-quantity", "1", "Include requested quantities"},
 	}},
-	"account-log": {"account/list_log", "Read the audit log for an action", "action", []option{
+	"account-log": {path: "account/list_log", help: "Read the audit log for an action", positional: "action", options: []option{
 		startDate, endDate, {"user-id", "id", "Filter by user ID"}, details,
 		{"limit", "3000", "Maximum log entries (max 3000)"},
 	}},
@@ -80,6 +81,15 @@ func queryName(opt option) string {
 
 func normalize(kind, value string) (string, bool) {
 	switch kind {
+	case "nonempty":
+		return value, strings.TrimSpace(value) != ""
+	case "text":
+		return value, true
+	case "decimal":
+		return value, decimalPattern.MatchString(value)
+	case "array":
+		var array []json.RawMessage
+		return value, json.Unmarshal([]byte(value), &array) == nil && array != nil
 	case "object":
 		var object map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(value), &object); err != nil || object == nil {
@@ -119,14 +129,33 @@ func normalize(kind, value string) (string, bool) {
 	}
 }
 
-func route(req request) (string, error) {
-	op, ok := reads[req.Command]
-	if !ok || req.Params == nil {
-		return "", errors.New("unknown read operation")
+func findOperation(name string) (op operation, write, found bool) {
+	if op, found = reads[name]; found {
+		return op, false, true
+	}
+	op, found = writes[name]
+	return op, found, found
+}
+
+func route(req request, allowWrites bool) (string, error) {
+	op, write, found := findOperation(req.Command)
+	if !found {
+		return "", errors.New("unknown operation")
+	}
+	if write && !allowWrites {
+		return "", errors.New("Breeze relay is read-only. Restart it with breezectl serve --rw SUBDOMAIN to enable writes")
+	}
+	if req.Params == nil {
+		return "", errors.New("missing operation parameters")
 	}
 	allowed := make(map[string]string)
-	for _, opt := range op.options {
+	for _, opt := range slices.Concat(op.required, op.options) {
 		allowed[queryName(opt)] = opt.kind
+	}
+	for _, opt := range op.required {
+		if _, present := req.Params[queryName(opt)]; !present {
+			return "", fmt.Errorf("--%s is required", opt.name)
+		}
 	}
 	if op.positional != "" {
 		kind := "id"

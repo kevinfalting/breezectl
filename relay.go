@@ -30,7 +30,7 @@ type reply struct {
 	Error  string          `json:"error,omitempty"`
 }
 
-type readOperation func(context.Context, request) (json.RawMessage, error)
+type relayOperation func(context.Context, request) (json.RawMessage, error)
 
 func sessionPrefix() string {
 	return fmt.Sprintf("breeze-go-%d-", os.Getuid())
@@ -76,7 +76,7 @@ func activeLease(path string) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK)
 }
 
-func runRelay(ctx context.Context, read readOperation, ready func()) error {
+func runRelay(ctx context.Context, execute relayOperation, ready func()) error {
 	directory, err := os.MkdirTemp("/tmp", sessionPrefix())
 	if err != nil {
 		return err
@@ -116,14 +116,14 @@ func runRelay(ctx context.Context, read readOperation, ready func()) error {
 				name := entry.Name()
 				token, ok := strings.CutSuffix(name, ".request")
 				if ok && requestID.MatchString(token) {
-					handleRequest(ctx, root, name, token+".reply", read)
+					handleRequest(ctx, root, name, token+".reply", execute)
 				}
 			}
 		}
 	}
 }
 
-func handleRequest(ctx context.Context, root *os.Root, name, responseName string, read readOperation) {
+func handleRequest(ctx context.Context, root *os.Root, name, responseName string, execute relayOperation) {
 	defer root.Remove(name)
 	pipe, err := openPipe(root, responseName, os.O_WRONLY)
 	if err != nil {
@@ -131,7 +131,7 @@ func handleRequest(ctx context.Context, root *os.Root, name, responseName string
 	}
 	defer pipe.Close()
 
-	result := relayRequest(ctx, root, name, read)
+	result := relayRequest(ctx, root, name, execute)
 	output, err := newPipeIO(ctx, pipe, time.Minute)
 	if err != nil {
 		return
@@ -140,7 +140,7 @@ func handleRequest(ctx context.Context, root *os.Root, name, responseName string
 	_ = json.NewEncoder(output).Encode(result)
 }
 
-func relayRequest(ctx context.Context, root *os.Root, name string, read readOperation) reply {
+func relayRequest(ctx context.Context, root *os.Root, name string, execute relayOperation) reply {
 	file, err := root.OpenFile(name, os.O_RDONLY|pipeFlags, 0)
 	if err != nil {
 		return reply{Error: "could not open the relay request"}
@@ -158,10 +158,7 @@ func relayRequest(ctx context.Context, root *os.Root, name string, read readOper
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return reply{Error: "invalid relay request"}
 	}
-	if _, err := route(req); err != nil {
-		return reply{Error: err.Error()}
-	}
-	result, err := read(ctx, req)
+	result, err := execute(ctx, req)
 	if err != nil {
 		return reply{Error: err.Error()}
 	}
@@ -241,7 +238,7 @@ func (pipe *pipeIO) Write(data []byte) (int, error) {
 }
 
 func askRelay(ctx context.Context, req request) (json.RawMessage, error) {
-	if _, err := route(req); err != nil {
+	if _, err := route(req, true); err != nil {
 		return nil, err
 	}
 	sessions, err := activeSessions()

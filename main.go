@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,17 +21,16 @@ import (
 const cliName = "breezectl"
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "Read-only CLI for Breeze ChMS.")
+	fmt.Fprintln(w, "CLI for Breeze ChMS. The relay starts in read-only mode by default.")
 	fmt.Fprintln(w, "Usage: "+cliName+" <command> [options]")
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintf(w, "  %-17s %s\n", "serve SUBDOMAIN", "Start the credential relay in your own Terminal")
-	names := make([]string, 0, len(reads))
-	for name := range reads {
-		names = append(names, name)
+	fmt.Fprintf(w, "  %-29s %s\n", "serve [--rw] SUBDOMAIN", "Start the credential relay in your own Terminal")
+	for _, name := range slices.Sorted(maps.Keys(reads)) {
+		fmt.Fprintf(w, "  %-29s %s\n", name, reads[name].help)
 	}
-	slices.Sort(names)
-	for _, name := range names {
-		fmt.Fprintf(w, "  %-17s %s\n", name, reads[name].help)
+	fmt.Fprintln(w, "Write commands (require serve --rw):")
+	for _, name := range slices.Sorted(maps.Keys(writes)) {
+		fmt.Fprintf(w, "  %-29s %s\n", name, writes[name].help)
 	}
 	fmt.Fprintln(w, "Use "+cliName+" <command> --help for options.")
 }
@@ -42,17 +42,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	name, args := args[0], args[1:]
 	if name == "serve" {
-		switch {
-		case len(args) == 1 && (args[0] == "--help" || args[0] == "-h"):
-			fmt.Fprintln(stdout, "Usage: "+cliName+" serve SUBDOMAIN")
-			return nil
-		case len(args) != 1:
-			return errors.New("usage: " + cliName + " serve SUBDOMAIN")
-		default:
-			return serve(ctx, strings.ToLower(args[0]), stdout)
-		}
+		return runServe(ctx, args, stdout, stderr)
 	}
-	op, ok := reads[name]
+	op, write, ok := findOperation(name)
 	if !ok {
 		return errors.New("unknown command. Run " + cliName + " --help")
 	}
@@ -68,8 +60,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stderr, " [options]\n%s\n", op.help)
 		flags.PrintDefaults()
 	}
-	count := flags.Bool("count", false, "Print the number of items returned by this request")
+	var count bool
+	if !write {
+		flags.BoolVar(&count, "count", false, "Print the number of items returned by this request")
+	}
 	options := make(map[string]option)
+	for _, opt := range op.required {
+		flags.String(opt.name, "", opt.help+" (required)")
+		options[opt.name] = opt
+	}
 	for _, opt := range op.options {
 		options[opt.name] = opt
 		if opt.kind == "1" || opt.kind == "true" {
@@ -108,7 +107,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *count {
+	if count {
 		var rows []json.RawMessage
 		if err := json.Unmarshal(result, &rows); err != nil || rows == nil {
 			return errors.New("--count requires an array response")
@@ -124,7 +123,34 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	return err
 }
 
-func serve(ctx context.Context, subdomain string, stdout io.Writer) error {
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	const syntax = "Usage: breezectl serve [--rw] SUBDOMAIN"
+	flags.Usage = func() {
+		fmt.Fprintln(stdout, syntax)
+		fmt.Fprintln(stdout, "  --rw  Enable write operations for this relay session")
+	}
+	allowWrites := flags.Bool("rw", false, "Enable write operations for this relay session")
+	var subdomain string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		subdomain, args = args[0], args[1:]
+	}
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if subdomain == "" && flags.NArg() == 1 {
+		subdomain = flags.Arg(0)
+	} else if subdomain == "" || flags.NArg() != 0 {
+		return errors.New(syntax)
+	}
+	return serve(ctx, strings.ToLower(subdomain), *allowWrites, stdout)
+}
+
+func serve(ctx context.Context, subdomain string, allowWrites bool, stdout io.Writer) error {
 	if !subdomainPattern.MatchString(subdomain) {
 		return errors.New("enter the subdomain alone, such as mychurch")
 	}
@@ -135,12 +161,16 @@ func serve(ctx context.Context, subdomain string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	api := newBreezeAPI(subdomain, key)
-	if _, err := api.read(ctx, request{Command: "check", Params: map[string]string{}}); err != nil {
+	api := newBreezeAPI(subdomain, key, allowWrites)
+	if _, err := api.execute(ctx, request{Command: "check", Params: map[string]string{}}); err != nil {
 		return err
 	}
-	return runRelay(ctx, api.read, func() {
-		fmt.Fprintln(stdout, "Breeze connected. Keep this window open. Press Ctrl+C to disconnect.")
+	return runRelay(ctx, api.execute, func() {
+		mode := "read-only"
+		if allowWrites {
+			mode = "read-write"
+		}
+		fmt.Fprintf(stdout, "Breeze connected (%s). Keep this window open. Press Ctrl+C to disconnect.\n", mode)
 	})
 }
 

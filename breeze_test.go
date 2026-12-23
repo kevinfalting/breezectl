@@ -28,7 +28,7 @@ func TestReadRoutes(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.command, func(t *testing.T) {
-			got, err := route(request{test.command, test.params})
+			got, err := route(request{test.command, test.params}, false)
 			if err != nil || got != test.want {
 				t.Fatalf("route = %q, %v, want %q", got, err, test.want)
 			}
@@ -47,7 +47,7 @@ func TestRouteRejectsUnexpectedMethodsAndParameters(t *testing.T) {
 		{"events", map[string]string{"start": "2026-12-31", "end": "2026-12-01"}},
 		{"event", map[string]string{"instance_id": "1", "schedule_limit": "100"}},
 	} {
-		if got, err := route(req); err == nil {
+		if got, err := route(req, false); err == nil {
 			t.Errorf("%+v produced %q", req, got)
 		}
 	}
@@ -61,7 +61,7 @@ func (fn transportFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestAPIDoesNotFollowRedirectsOrLeakKey(t *testing.T) {
 	const secret = "test-key-should-stay-in-relay"
-	api := newBreezeAPI("mychurch", secret)
+	api := newBreezeAPI("mychurch", secret, false)
 	calls := 0
 	api.client.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
@@ -75,7 +75,7 @@ func TestAPIDoesNotFollowRedirectsOrLeakKey(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader(secret)),
 		}, nil
 	})
-	_, err := api.read(context.Background(), request{"check", map[string]string{}})
+	_, err := api.execute(context.Background(), request{"check", map[string]string{}})
 	if err == nil || !strings.Contains(err.Error(), "redirect") || strings.Contains(err.Error(), secret) || calls != 1 {
 		t.Fatalf("unexpected redirect behavior: calls=%d, err=%v", calls, err)
 	}
@@ -209,5 +209,87 @@ func TestRelayAcrossProcesses(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(directory, "active")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("relay was not cleaned up: %v", err)
+	}
+}
+
+func TestRelayWritePermission(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	const name = "write.request"
+	const secret = "test-key-should-stay-in-relay"
+	raw := []byte(`{"command":"assign-tag","params":{"tag_id":"7","person_id":"42"}}`)
+	if err := root.WriteFile(name, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []struct {
+		name        string
+		allowWrites bool
+	}{
+		{"read-only", false},
+		{"read-write", true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			api := newBreezeAPI("mychurch", secret, mode.allowWrites)
+			calls := 0
+			api.client.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.String() != "https://mychurch.breezechms.com/api/tags/assign?person_id=42&tag_id=7" ||
+					req.Method != http.MethodGet || req.Header.Get("Api-Key") != secret {
+					t.Fatal("unexpected upstream write request")
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("true")),
+				}, nil
+			})
+
+			got := relayRequest(context.Background(), root, name, api.execute)
+			if mode.allowWrites {
+				if calls != 1 || got.Error != "" || string(got.Result) != "true" {
+					t.Fatalf("read-write relay made %d requests and returned %+v", calls, got)
+				}
+			} else if calls != 0 || !strings.Contains(got.Error, "serve --rw") {
+				t.Fatalf("read-only relay made %d requests and returned %+v", calls, got)
+			}
+		})
+	}
+}
+
+func TestWriteParameters(t *testing.T) {
+	tests := []struct {
+		req  request
+		want string
+	}{
+		{request{"update-person", map[string]string{"person_id": "42"}}, "--fields-json is required"},
+		{request{"update-person", map[string]string{"person_id": "42", "fields_json": "{}"}}, "invalid value for fields_json"},
+		{request{"add-attendance", map[string]string{"person_id": "42", "instance_id": "7", "direction": "delete"}}, "invalid value for direction"},
+		{request{"delete-person", map[string]string{"person_id": "42", "url": "https://elsewhere.test"}}, "unknown parameter"},
+		{request{"people/delete", map[string]string{"person_id": "42"}}, "unknown operation"},
+	}
+	for _, test := range tests {
+		if _, err := route(test.req, true); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%+v produced error %v, want %q", test.req, err, test.want)
+		}
+	}
+	got, err := route(request{"add-tag", map[string]string{"name": "Youth & Family"}}, true)
+	if err != nil || got != "/api/tags/add_tag?name=Youth%20%26%20Family" {
+		t.Fatalf("add-tag route = %q, %v", got, err)
+	}
+}
+
+func TestWriteResponseFailure(t *testing.T) {
+	api := newBreezeAPI("mychurch", "test-key", true)
+	for _, body := range []string{`false`, `{"success":false}`} {
+		if _, err := api.response("assign-tag", []byte(body)); err == nil {
+			t.Errorf("accepted unsuccessful write response %s", body)
+		}
+	}
+	if _, err := api.response("people", []byte("true")); err == nil {
+		t.Error("accepted boolean response for read")
 	}
 }
